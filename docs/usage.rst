@@ -701,6 +701,31 @@ of these ways:
     # Using the close function
     db.close()
 
+HistoryMiddleware
+^^^^^^^^^^^^^^^^^
+
+The ``HistoryMiddleware`` remembers every earlier version of the database. You
+can query any of them, with the same API as the current one:
+
+>>> from tinydb.middlewares import HistoryMiddleware
+>>> db = TinyDB('db.json', storage=HistoryMiddleware(JSONStorage))
+>>> users = db.table('users')
+>>> users.insert({'name': 'John', 'age': 22})
+>>> users.update({'age': 23}, User.name == 'John')
+>>> db.storage.version
+2
+>>> db.storage.as_of(1).table('users').search(User.age < 23)
+[{'name': 'John', 'age': 22}]
+>>> db.storage.history('users', 1)
+[(0, None), (1, {'name': 'John', 'age': 22}), (2, {'name': 'John', 'age': 23})]
+
+Version 0 is the data that was there when the database was opened, and each
+write creates a new version. ``as_of()`` returns a copy in memory, and takes
+negative numbers to count back from the current version. ``versions`` lists
+the time of each write. Only the changes are kept, but the history lives in
+memory and is lost when the database is closed. Use ``max_versions`` to limit
+it, e.g. ``HistoryMiddleware(JSONStorage, max_versions=1000)``.
+
 .. _mypy_type_checking:
 
 MyPy Type Checking

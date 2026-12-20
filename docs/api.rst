@@ -132,7 +132,7 @@ details.
 ----------------------
 
 .. automodule:: tinydb.middlewares
-    :members: CachingMiddleware
+    :members: CachingMiddleware, HistoryMiddleware
     :special-members:
     :exclude-members: __weakref__
 

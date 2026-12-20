@@ -2,7 +2,9 @@
 Contains the :class:`base class <tinydb.middlewares.Middleware>` for
 middlewares and implementations.
 """
-from typing import Optional
+import copy
+import time
+from typing import Any, Optional
 
 from tinydb import Storage
 
@@ -140,3 +142,166 @@ class CachingMiddleware(Middleware):
         self.storage.close()
         self._closed = True
         self.cache = None
+
+
+# Marks a document that did not exist in an earlier version
+_MISSING = object()
+
+
+class HistoryMiddleware(Middleware):
+    """
+    Remember every earlier version of the database, and query it like the
+    current one.
+
+    Each write creates a new version, numbered from 0 for the data that was
+    there when the database was opened. Only the changes are kept, but the
+    history lives in memory and is lost when the database is closed.
+
+    :param max_versions: How many versions to keep, or ``None`` for all
+    """
+
+    def __init__(self, storage_cls, max_versions: Optional[int] = None):
+        super().__init__(storage_cls)
+
+        if max_versions is not None and max_versions < 1:
+            raise ValueError('max_versions must be at least 1')
+
+        self.max_versions = max_versions
+        # TinyDB changes the data it has read in place before writing it
+        # back, so we need a copy of our own to see what has changed.
+        self._current: Optional[dict] = None
+        # For each version after the first: the time it was written and how
+        # to go back to the version before it.
+        self._undo: list[tuple[float, dict]] = []
+        self._first = 0
+        self._first_time: Optional[float] = None
+
+    def read(self):
+        data = self.storage.read()
+        if self._current is None:
+            # TinyDB may change what it reads before it writes, so this has
+            # to be copied now.
+            self._current = copy.deepcopy(data or {})
+        return data
+
+    def write(self, data):
+        old = self._state()
+        new = copy.deepcopy(data)
+        self.storage.write(data)
+        self._current = new
+
+        # For every changed table, the documents as they were before
+        patch: dict[str, Any] = {}
+        for name in old.keys() | new.keys():
+            old_table, new_table = old.get(name), new.get(name)
+
+            if old_table == new_table:
+                continue
+            if old_table is None:
+                patch[name] = None  # The table did not exist
+                continue
+
+            new_table = new_table or {}
+            patch[name] = {
+                doc_id: old_table.get(doc_id, _MISSING)
+                for doc_id in old_table.keys() | new_table.keys()
+                if old_table.get(doc_id, _MISSING)
+                != new_table.get(doc_id, _MISSING)
+            }
+
+        self._undo.append((time.time(), patch))
+        if self.max_versions is not None:
+            while len(self._undo) >= self.max_versions:
+                self._first_time = self._undo.pop(0)[0]
+                self._first += 1
+
+    @property
+    def version(self) -> int:
+        """
+        The number of the current version.
+        """
+        return self._first + len(self._undo)
+
+    @property
+    def versions(self) -> list[tuple[int, float]]:
+        """
+        All versions that are kept, as ``(version, timestamp)`` pairs. The
+        timestamp is the time of writing as given by :func:`time.time`, or
+        ``None`` for version 0.
+        """
+        times: list = [self._first_time]
+        times += [timestamp for timestamp, _ in self._undo]
+        return list(enumerate(times, self._first))
+
+    def as_of(self, version: int):
+        """
+        Get a copy of the database as it was in a version. It is a TinyDB
+        instance in memory, so it supports all queries. Changing it does not
+        change the history.
+
+        Negative numbers count back from the current version, e.g. ``-1`` is
+        the one before it.
+        """
+        from tinydb import TinyDB
+        from tinydb.storages import MemoryStorage
+
+        db = TinyDB(storage=MemoryStorage)
+        db.storage.write(self._data_at(version))
+        return db
+
+    def history(self, table: str, doc_id: int) -> list[tuple[int, Any]]:
+        """
+        How a document has changed, as ``(version, document)`` pairs, oldest
+        first. The document is ``None`` for the versions where it did not
+        exist.
+        """
+        key = str(doc_id)
+        doc = self._state().get(table, {}).get(key)
+        # The document, and the oldest version known to have it
+        changes = [(self.version, doc)]
+
+        # Undoing write number `index` goes back to version first + index
+        for index in reversed(range(len(self._undo))):
+            changed = self._undo[index][1].get(table, _MISSING)
+            if changed is _MISSING:
+                continue
+            if changed is not None:
+                doc = changed.get(key, doc)
+            if changed is None or doc is _MISSING:
+                doc = None
+            if doc != changes[-1][1]:
+                changes.append((self._first + index, doc))
+            else:
+                changes[-1] = (self._first + index, doc)
+
+        changes[-1] = (self._first, changes[-1][1])
+        return [(version, copy.deepcopy(doc))
+                for version, doc in reversed(changes)]
+
+    def _state(self) -> dict:
+        if self._current is None:
+            self._current = copy.deepcopy(self.storage.read() or {})
+        return self._current
+
+    def _data_at(self, version: int) -> dict:
+        if version < 0:
+            version += self.version
+        if not self._first <= version <= self.version:
+            raise IndexError(
+                f'Version {version} is not kept, only '
+                f'{self._first} to {self.version}'
+            )
+
+        data = copy.deepcopy(self._state())
+        for _, patch in reversed(self._undo[version - self._first:]):
+            for name, docs in patch.items():
+                if docs is None:
+                    del data[name]
+                    continue
+                table = data.setdefault(name, {})
+                for doc_id, doc in docs.items():
+                    if doc is _MISSING:
+                        del table[doc_id]
+                    else:
+                        table[doc_id] = copy.deepcopy(doc)
+        return data

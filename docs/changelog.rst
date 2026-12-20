@@ -22,6 +22,7 @@ see `semver.org <http://semver.org/>`_
 unreleased
 ^^^^^^^^^^
 
+- Feature: Add ``HistoryMiddleware`` to query earlier versions of the database
 - **Drop official support for Python 3.10**. Python 3.10 has reached its
   official End of Life (October 2026). TinyDB now requires Python 3.11
   or later
